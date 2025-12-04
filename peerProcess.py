@@ -156,6 +156,7 @@ def log_event(peer_id, message, remote_peer_id=None, piece_index=None, num_piece
     elif "has downloaded the complete file" in message:
         log_msg = f"Peer {peer_id} has downloaded the complete file."
     else:
+        # Generic logging fallback for error/debug messages
         log_msg = f"Peer {peer_id} {message}"
         
     log_line = f"[{timestamp}]: {log_msg}\n"
@@ -173,6 +174,7 @@ def recv_all(sock, n):
     """Robustly receive exactly n bytes from the socket."""
     data = b''
     while len(data) < n:
+        # Socket timeout is handled by the caller (ConnectionHandler.message_loop)
         packet = sock.recv(n - len(data))
         if not packet:
             raise ConnectionError("Socket closed prematurely.")
@@ -257,7 +259,8 @@ class ConnectionHandler(threading.Thread):
         # Rate Tracking for Choking Logic
         self.bytes_downloaded_in_interval = 0
 
-        self.socket.settimeout(30)
+        # FIX: Set a timeout for socket operations to detect unresponsive peers
+        self.socket.settimeout(20)
 
     def run(self):
         try:
@@ -329,25 +332,23 @@ class ConnectionHandler(threading.Thread):
                     self.send_message(make_not_interested_message())
             
             self.handle_actual_message(msg_type, payload)
-
+            
+        except socket.timeout:
+            # If the remote peer doesn't send a bitfield in time, gracefully move on.
+            pass
         except ConnectionError:
             pass 
         except Exception as e:
             log_event(self.peer_id, f"Error during bitfield exchange with Peer {self.remote_peer_id}: {e}")
-        except socket.timeout:
-            if self.waiting_for_piece:
-                self.peer_instance.clear_pending_request(self.requested_piece_index, self.remote_peer_id)
-                self.waiting_for_piece = False
-                self.requested_piece_index = -1
-                # Try to send a new request to break the cycle
-                if not self.choked:
-                    self.send_request_message()
 
     def handle_actual_message(self, msg_type, payload):
         
         if msg_type == MSG_CHOKE:
             log_event(self.peer_id, "is choked by Peer", self.remote_peer_id)
             self.choked = True
+            # FIX: If choked, release the pending request so another peer can request it.
+            if self.requested_piece_index != -1:
+                self.peer_instance.clear_pending_request(self.requested_piece_index, self.remote_peer_id)
             self.waiting_for_piece = False
             self.requested_piece_index = -1
             
@@ -392,6 +393,7 @@ class ConnectionHandler(threading.Thread):
                 
                 self.bytes_downloaded_in_interval += len(piece_content)
                 
+                # FIX: Pass the remote_peer_id to clear the pending request upon success
                 self.peer_instance.save_and_update_piece(piece_index, piece_content, self.remote_peer_id)
                 
                 self.waiting_for_piece = False
@@ -417,13 +419,36 @@ class ConnectionHandler(threading.Thread):
 
     def message_loop(self):
         while True:
-            length_bytes = recv_all(self.socket, 4)
-            message_length = struct.unpack('>I', length_bytes)[0]
-            full_message = recv_all(self.socket, message_length)
+            try:
+                # The socket timeout set in __init__ will raise socket.timeout if no data is received.
+                length_bytes = recv_all(self.socket, 4)
+                message_length = struct.unpack('>I', length_bytes)[0]
+                full_message = recv_all(self.socket, message_length)
+                
+                msg_type = full_message[0]
+                payload = full_message[1:]
+                self.handle_actual_message(msg_type, payload)
+
+            # FIX: Catch socket timeout and reset the piece request state
+            except socket.timeout:
+                if self.waiting_for_piece:
+                    self.peer_instance.clear_pending_request(self.requested_piece_index, self.remote_peer_id)
+                    log_event(self.peer_id, f"Timed out waiting for piece {self.requested_piece_index} from Peer", self.remote_peer_id)
+                    self.waiting_for_piece = False
+                    self.requested_piece_index = -1
+                    
+                    # Try re-requesting if still unchoked
+                    if not self.choked:
+                        self.send_request_message()
+                continue
             
-            msg_type = full_message[0]
-            payload = full_message[1:]
-            self.handle_actual_message(msg_type, payload)
+            except ConnectionError as ce:
+                # Propagate connection errors to the run method for cleanup
+                raise ce
+            except Exception as e:
+                # General unhandled exception (e.g., unexpected message format)
+                log_event(self.peer_id, f"Unexpected error in message loop with Peer {self.remote_peer_id}: {e}")
+                break
 
 # ====================================================================
 # --- 5. Main Peer Class ---
@@ -451,6 +476,7 @@ class Peer:
             split_file(self.config, self.peer_dir)
 
         self.remote_bitfields = {} 
+        # Stores {piece_index: peer_id} for pieces currently requested but not yet received
         self.pending_requests = {} 
         
         self.last_unchoke_time = time.time()
@@ -501,16 +527,29 @@ class Peer:
             
             while not self.terminated:
                 try:
+                    # Set a short timeout on accept to check for termination flag
+                    self.listener_socket.settimeout(1)
                     conn, addr = self.listener_socket.accept()
+                    # Reset blocking to normal on new connection for handler thread
+                    conn.settimeout(None) 
                     handler = ConnectionHandler(self.peer_id, 0, conn, self, is_incoming=True)
                     handler.start()
-                except socket.error:
+                except socket.timeout:
+                    # Expected if loop is waiting and termination hasn't occurred
+                    pass 
+                except socket.error as e:
                     # Expected error when listener socket is closed by stop_service()
                     if self.terminated: break
-                    raise
+                    log_event(self.peer_id, f"Listener socket error: {e}")
+                    break
+                except Exception as e:
+                    if not self.terminated:
+                        log_event(self.peer_id, f"Listener unexpected error: {e}")
+                    break
+
         except Exception:
             if not self.terminated:
-                 log_event(self.peer_id, f"Listener error, shutting down.")
+                 log_event(self.peer_id, f"Listener setup error, shutting down.")
             
     def make_outbound_connections(self):
         for remote_peer in self.all_peers:
@@ -544,10 +583,20 @@ class Peer:
                 self.optimistic_unchoked_peer = None
             
             # Re-request pieces if the peer holding the request crashed
+            # FIX: Use clear_pending_request to safely remove the lock
             pending_pieces = list(self.pending_requests.keys())
             for piece_idx in pending_pieces:
                 if self.pending_requests[piece_idx] == peer_id:
-                    del self.pending_requests[piece_idx]
+                    self.clear_pending_request(piece_idx, peer_id)
+
+    # FIX: Added utility function to safely clear a pending request.
+    def clear_pending_request(self, piece_index, remote_peer_id):
+        """Removes a piece from pending requests if the source peer matches."""
+        with self.peer_lock:
+            # Only remove the request if it was actually held by the peer that timed out/failed.
+            if self.pending_requests.get(piece_index) == remote_peer_id:
+                del self.pending_requests[piece_index]
+
 
     # --- File Management and Bitfield ---
     def encode_bitfield(self):
@@ -634,7 +683,8 @@ class Peer:
                 self.pieces_completed += 1
                 have_to_broadcast = True
                 
-                if piece_index in self.pending_requests:
+                # FIX: Remove from pending requests immediately upon completion.
+                if self.pending_requests.get(piece_index) == remote_peer_id:
                     del self.pending_requests[piece_index]
             
             log_event(self.peer_id, "has downloaded the piece", remote_peer_id, piece_index=piece_index, num_pieces=self.pieces_completed)
@@ -682,7 +732,8 @@ class Peer:
         """Re-selects k preferred neighbors every p seconds."""
         
         current_time = time.time()
-        interval = current_time - self.last_unchoke_time
+        # Ensure interval is non-zero to prevent ZeroDivisionError
+        interval = max(0.001, current_time - self.last_unchoke_time)
         download_rates = {}
         
         with self.peer_lock:
@@ -693,10 +744,7 @@ class Peer:
                     interested_peers.append(pid)
 
                 # Calculate rate
-                if interval > 0:
-                    download_rates[pid] = handler.bytes_downloaded_in_interval / interval
-                else:
-                    download_rates[pid] = 0
+                download_rates[pid] = handler.bytes_downloaded_in_interval / interval
                 
                 # Reset tracker for the next interval
                 handler.bytes_downloaded_in_interval = 0
@@ -809,10 +857,13 @@ class Peer:
         """Checks if all peers have the complete file to terminate the process."""
         with self.peer_lock:
             # Log self-completion if just achieved
-            if self.pieces_completed == self.config.PieceCount and not self.has_logged_completion:
-                log_event(self.peer_id, "has downloaded the complete file.")
+            if self.pieces_completed == self.config.PieceCount and not self.file_is_complete:
+                self.file_is_complete = True
                 self.has_logged_completion = True
+                log_event(self.peer_id, "has downloaded the complete file.")
                 self.global_completion_status[self.peer_id] = True
+                # Combine file now that it's complete
+                combine_file(self.config, self.peer_dir, self.pieces_completed)
             
             all_complete = all(self.global_completion_status.values())
             
@@ -842,6 +893,8 @@ class Peer:
         # 3. Shutdown listener socket
         if self.listener_socket:
             try:
+                # Set a short timeout and immediately close to stop the blocking accept() call
+                self.listener_socket.settimeout(0.1) 
                 self.listener_socket.close()
             except Exception:
                 pass
